@@ -1,0 +1,290 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local Config = {
+    AimHoldKey = Enum.KeyCode.Q,
+    AimToggleKey = Enum.KeyCode.J,
+    HitboxToggleKey = Enum.KeyCode.H,
+    UnloadKey = Enum.KeyCode.End,
+
+    FovRadius = 180,       -- pixels around screen center
+    MaxDistance = 120,     -- studs; uncalibrated, not the game's grab range
+    Smoothing = 14,        -- higher = faster camera pull
+    AimPartName = "HumanoidRootPart",
+    VisibleOnly = true,
+
+    HitboxSize = 7,        -- cube edge in studs
+    HitboxMin = 2,
+    HitboxMax = 25,
+    HitboxStep = 1,
+    SizeDownKey = Enum.KeyCode.LeftBracket,
+    SizeUpKey = Enum.KeyCode.RightBracket,
+    GrabModelName = "GrabParts", -- unverified for this build: model the game creates in Workspace while grabbing
+    ReleaseCooldown = 1.5, -- seconds after release, so the thrown player keeps normal mass
+    HitboxTransparency = 0.75,
+}
+
+local env = (getgenv and getgenv()) or _G
+if env.AeroUnload then
+    env.AeroUnload()
+end
+
+local LocalPlayer = Players.LocalPlayer
+local connections = {}
+local originals = {} -- [HumanoidRootPart] = saved properties
+local aimEnabled, hitboxEnabled, aimHeld = true, false, false
+local lockedPlayer = nil
+local blockedUntil = {} -- [Player] = time until their hitbox may be expanded again
+local heldName = "-"
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "AeroAim"
+gui.IgnoreGuiInset = true
+gui.ResetOnSpawn = false
+gui.Parent = (gethui and gethui()) or LocalPlayer:WaitForChild("PlayerGui")
+
+local circle = Instance.new("Frame")
+circle.AnchorPoint = Vector2.new(0.5, 0.5)
+circle.Position = UDim2.fromScale(0.5, 0.5)
+circle.Size = UDim2.fromOffset(Config.FovRadius * 2, Config.FovRadius * 2)
+circle.BackgroundTransparency = 1
+circle.Parent = gui
+Instance.new("UICorner", circle).CornerRadius = UDim.new(1, 0)
+local stroke = Instance.new("UIStroke", circle)
+stroke.Thickness = 1
+
+local label = Instance.new("TextLabel")
+label.Position = UDim2.new(0, 12, 0.5, 0)
+label.Size = UDim2.fromOffset(280, 58)
+label.BackgroundTransparency = 0.4
+label.BackgroundColor3 = Color3.new(0, 0, 0)
+label.TextColor3 = Color3.new(1, 1, 1)
+label.TextSize = 14
+label.Parent = gui
+
+local function refreshLabel()
+    label.Text = string.format("Aim [J]: %s (hold Q)\nHitbox [H]: %s, size %d  [ [ / ] ]\nHolding: %s",
+        aimEnabled and "ON" or "OFF", hitboxEnabled and "ON" or "OFF", Config.HitboxSize, heldName)
+    circle.Visible = aimEnabled
+end
+
+local function aliveCharacter(player)
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if humanoid and humanoid.Health > 0 then
+        return character
+    end
+    return nil
+end
+
+local function restore(part)
+    local saved = originals[part]
+    if not saved then return end
+    originals[part] = nil
+    if part.Parent then
+        for property, value in pairs(saved) do
+            part[property] = value.v
+        end
+    end
+end
+
+local function restoreAll()
+    for part in pairs(originals) do
+        restore(part)
+    end
+end
+
+local function expand(part)
+    if originals[part] then return end
+    originals[part] = {
+        Size = { v = part.Size },
+        Transparency = { v = part.Transparency },
+        CanCollide = { v = part.CanCollide },
+        CustomPhysicalProperties = { v = part.CustomPhysicalProperties },
+    }
+    -- Lower density so the bigger box keeps roughly the same mass when thrown.
+    local physical = part.CurrentPhysicalProperties
+    local oldVolume = part.Size.X * part.Size.Y * part.Size.Z
+    local newSize = Vector3.one * Config.HitboxSize
+    local newVolume = newSize.X * newSize.Y * newSize.Z
+    local density = math.max(physical.Density * oldVolume / newVolume, 0.01)
+
+    part.CustomPhysicalProperties = PhysicalProperties.new(
+        density, physical.Friction, physical.Elasticity,
+        physical.FrictionWeight, physical.ElasticityWeight)
+    part.Size = newSize
+    part.Transparency = Config.HitboxTransparency
+    part.CanCollide = false
+end
+
+local function playerOfPart(part)
+    local current = part
+    while current and current ~= Workspace do
+        local player = Players:GetPlayerFromCharacter(current)
+        if player then
+            return player ~= LocalPlayer and player or nil
+        end
+        current = current.Parent
+    end
+    return nil
+end
+
+-- Blocks expansion for every player that a grab weld is attached to.
+local function updateHeld()
+    local name = "-"
+    local function block(part)
+        local player = part and playerOfPart(part)
+        if player then
+            blockedUntil[player] = os.clock() + Config.ReleaseCooldown
+            name = player.Name
+        end
+    end
+    for _, child in ipairs(Workspace:GetChildren()) do
+        if child.Name == Config.GrabModelName then
+            for _, item in ipairs(child:GetDescendants()) do
+                if item:IsA("WeldConstraint") or item:IsA("JointInstance") then
+                    block(item.Part0)
+                    block(item.Part1)
+                end
+            end
+        end
+    end
+    if name ~= heldName then
+        heldName = name
+        refreshLabel()
+    end
+end
+
+local function resizeHitboxes(step)
+    Config.HitboxSize = math.clamp(Config.HitboxSize + step, Config.HitboxMin, Config.HitboxMax)
+    restoreAll() -- the next Heartbeat applies the new size
+    refreshLabel()
+end
+
+local function updateHitboxes()
+    local wanted = {}
+    updateHeld()
+    if hitboxEnabled then
+        for _, player in ipairs(Players:GetPlayers()) do
+            local character = player ~= LocalPlayer and aliveCharacter(player)
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+            if root and os.clock() >= (blockedUntil[player] or 0) then
+                wanted[root] = true
+                expand(root)
+            end
+        end
+    end
+    for part in pairs(originals) do
+        if not wanted[part] then
+            restore(part)
+        end
+    end
+end
+
+local function isVisible(camera, part, character)
+    if not Config.VisibleOnly then return true end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { LocalPlayer.Character, camera }
+    local origin = camera.CFrame.Position
+    local hit = Workspace:Raycast(origin, part.Position - origin, params)
+    return hit == nil or hit.Instance:IsDescendantOf(character)
+end
+
+-- Returns the aim part and its screen distance from center, or nil.
+local function evaluate(camera, player)
+    if player == LocalPlayer or player.Parent ~= Players then return nil end
+    local character = aliveCharacter(player)
+    local part = character and character:FindFirstChild(Config.AimPartName)
+    local myCharacter = LocalPlayer.Character
+    local myRoot = myCharacter and myCharacter:FindFirstChild("HumanoidRootPart")
+    if not part or not myRoot then return nil end
+    if (part.Position - myRoot.Position).Magnitude > Config.MaxDistance then return nil end
+
+    local screen, onScreen = camera:WorldToViewportPoint(part.Position)
+    if not onScreen then return nil end
+    local offset = (Vector2.new(screen.X, screen.Y) - camera.ViewportSize / 2).Magnitude
+    if offset > Config.FovRadius or not isVisible(camera, part, character) then return nil end
+    return part, offset
+end
+
+local function findTarget(camera)
+    -- Keep the current target while it stays valid, so aim does not jitter.
+    if lockedPlayer then
+        local part = evaluate(camera, lockedPlayer)
+        if part then return part end
+        lockedPlayer = nil
+    end
+    local bestPart, bestOffset = nil, math.huge
+    for _, player in ipairs(Players:GetPlayers()) do
+        local part, offset = evaluate(camera, player)
+        if part and offset < bestOffset then
+            bestPart, bestOffset, lockedPlayer = part, offset, player
+        end
+    end
+    return bestPart
+end
+
+local function aimStep(deltaTime)
+    local camera = Workspace.CurrentCamera
+    if not (camera and aimEnabled and aimHeld) or UserInputService:GetFocusedTextBox() then
+        lockedPlayer = nil
+        return
+    end
+    local part = findTarget(camera)
+    if not part then return end
+    local goal = CFrame.lookAt(camera.CFrame.Position, part.Position)
+    local alpha = 1 - math.exp(-Config.Smoothing * deltaTime)
+    camera.CFrame = camera.CFrame:Lerp(goal, alpha)
+end
+
+local function unload()
+    RunService:UnbindFromRenderStep("AeroAim")
+    for _, connection in ipairs(connections) do
+        connection:Disconnect()
+    end
+    table.clear(connections)
+    restoreAll()
+    gui:Destroy()
+    env.AeroUnload = nil
+end
+
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, processed)
+    if UserInputService:GetFocusedTextBox() then return end
+    local key = input.KeyCode
+    if key == Config.UnloadKey then
+        unload()
+        return
+    end
+    if key == Config.AimHoldKey then
+        aimHeld = true
+    elseif not processed and key == Config.AimToggleKey then
+        aimEnabled = not aimEnabled
+        refreshLabel()
+    elseif not processed and key == Config.HitboxToggleKey then
+        hitboxEnabled = not hitboxEnabled
+        refreshLabel()
+    elseif not processed and key == Config.SizeUpKey then
+        resizeHitboxes(Config.HitboxStep)
+    elseif not processed and key == Config.SizeDownKey then
+        resizeHitboxes(-Config.HitboxStep)
+    end
+end))
+
+table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+    if input.KeyCode == Config.AimHoldKey then
+        aimHeld = false
+    end
+end))
+
+table.insert(connections, UserInputService.WindowFocusReleased:Connect(function()
+    aimHeld = false
+end))
+
+table.insert(connections, RunService.Heartbeat:Connect(updateHitboxes))
+RunService:BindToRenderStep("AeroAim", Enum.RenderPriority.Camera.Value + 1, aimStep)
+
+env.AeroUnload = unload
+refreshLabel()
